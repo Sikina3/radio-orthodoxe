@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef } from "react";
 import Navbar from "@/components/Navbar";
 import RadioPlayer from "@/components/RadioPlayer";
+import SpeakRequest from "@/components/SpeakRequest";
 import Chat from "@/components/Chat";
 import styles from "./page.module.css";
 import { io } from "socket.io-client";
@@ -43,7 +44,10 @@ export default function Home() {
 
         <section className={styles.playerSection}>
           <div className={styles.playerGrid}>
-            <RadioPlayer currentShow={currentShow} />
+            <div className={styles.playerColumn}>
+              <RadioPlayer currentShow={currentShow} />
+              <SpeakRequest />
+            </div>
             <Chat />
           </div>
         </section>

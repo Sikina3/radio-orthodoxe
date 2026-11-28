@@ -72,6 +72,12 @@
   align-items: start;
 }
 
+.playerColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
 @media (max-width: 1100px) {
   .playerGrid {
     grid-template-columns: 1fr;

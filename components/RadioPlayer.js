@@ -1,218 +1,166 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
-import { Play, Pause, Volume2, VolumeX, Radio } from "lucide-react";
+import { Play, Pause, Volume2, VolumeX } from "lucide-react";
 import styles from "./RadioPlayer.module.css";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { io } from "socket.io-client";
+import { AUDIO_SOCKET_OPTIONS, createRadioContext, createPlayback } from "@/lib/radio-audio";
 
 export default function RadioPlayer({ currentShow }) {
-  const socketRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLive, setIsLive] = useState(false);
   const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
-  const audioContextRef = useRef(null);
-  const nextStartTimeRef = useRef(0);
-  const queueRef = useRef([]);
-  const queuedDurationRef = useRef(0);
-  const schedulerIntervalRef = useRef(null);
-  const INITIAL_BUFFER_SEC = 8.0; // Encore augmenté pour les débits à 30KB/s
-  const MAX_BUFFER_SEC = 20.0; // Plus de marge pour respirer
-  const SAMPLE_RATE = 12000;
-
-  const isPlayingRef = useRef(isPlaying);
-  const isLiveRef = useRef(isLive);
-  const volumeRef = useRef(volume);
-  const isVolumeMutedRef = useRef(isMuted);
-  const isBufferingRef = useRef(isBuffering);
+  const [error, setError] = useState("");
+  const [activeSpeakerName, setActiveSpeakerName] = useState(null);
+  const audioRef = useRef(null);
+  const wantedRef = useRef(false);
+  const liveRef = useRef(false);
+  const generationRef = useRef(0);
+  const levelRef = useRef(0.8);
 
   useEffect(() => {
-    isPlayingRef.current = isPlaying;
-    isLiveRef.current = isLive;
-    volumeRef.current = volume;
-    isVolumeMutedRef.current = isMuted;
-    isBufferingRef.current = isBuffering;
-  }, [isPlaying, isLive, volume, isMuted, isBuffering]);
+    levelRef.current = isMuted ? 0 : volume;
+    audioRef.current?.main?.volume(levelRef.current);
+    audioRef.current?.guest?.volume(levelRef.current);
+  }, [volume, isMuted]);
 
   useEffect(() => {
-    const socket = io();
-    socketRef.current = socket;
-
-    socket.on("live-status", (status) => {
-      setIsLive(status);
-      if (!status) {
-        setIsPlaying(false);
-        if (audioContextRef.current) {
-          audioContextRef.current.close();
-          audioContextRef.current = null;
-        }
-        nextStartTimeRef.current = 0;
-      }
-    });
-
-    socket.on("audio-stream", async (data) => {
-      // Accumulate incoming chunks in a queue. A separate scheduler will
-      // consume the queue and schedule AudioBufferSource nodes to smooth
-      // playback and avoid gaps when the network is unstable.
-      if (!isLiveRef.current) return;
-
-      try {
-        const int16Data = new Int16Array(data);
-        const float32Data = new Float32Array(int16Data.length);
-        for (let i = 0; i < int16Data.length; i++) {
-          float32Data[i] = int16Data[i] / 0x7fff;
-        }
-
-        // push into queue
-        queueRef.current.push(float32Data);
-        queuedDurationRef.current += float32Data.length / SAMPLE_RATE;
-
-        // drop old data if we grew too large
-        while (
-          queuedDurationRef.current > MAX_BUFFER_SEC &&
-          queueRef.current.length > 0
-        ) {
-          const dropped = queueRef.current.shift();
-          queuedDurationRef.current -= dropped.length / SAMPLE_RATE;
-          console.warn("Dropping buffer chunk to keep buffer size bounded");
-        }
-      } catch (err) {
-        console.error("Failed to enqueue audio chunk", err);
-      }
-    });
-
-    // Scheduler: runs periodically to schedule buffered chunks into AudioContext
-    const startScheduler = () => {
-      if (schedulerIntervalRef.current) return;
-
-      schedulerIntervalRef.current = setInterval(() => {
-        if (!isPlayingRef.current || !isLiveRef.current) return;
-
-        if (!audioContextRef.current) {
-          audioContextRef.current = new (
-            window.AudioContext || window.webkitAudioContext
-          )({ sampleRate: SAMPLE_RATE });
-          nextStartTimeRef.current = 0;
-        }
-
-        const ac = audioContextRef.current;
-        const now = ac.currentTime;
-
-        if (
-          nextStartTimeRef.current === 0 &&
-          queuedDurationRef.current < INITIAL_BUFFER_SEC
-        ) {
-          if (!isBufferingRef.current) setIsBuffering(true);
-          return;
-        }
-
-        if (isBufferingRef.current) setIsBuffering(false);
-
-        if (nextStartTimeRef.current === 0) {
-          nextStartTimeRef.current = now + 0.2; // small safety lead
-        }
-
-        // If we fell behind, resync a little
-        if (nextStartTimeRef.current < now) {
-          nextStartTimeRef.current = now + 0.1; // Un peu plus de marge pour le saut
-        }
-
-        // Schedule while we have queued data and we are within a reasonable lookahead
-        const LOOKAHEAD = 8.0;
-        while (
-          queueRef.current.length > 0 &&
-          nextStartTimeRef.current < now + LOOKAHEAD
-        ) {
-          const chunk = queueRef.current.shift();
-          const duration = chunk.length / SAMPLE_RATE;
-
-          const buffer = ac.createBuffer(1, chunk.length, SAMPLE_RATE);
-          buffer.getChannelData(0).set(chunk);
-
-          const source = ac.createBufferSource();
-          source.buffer = buffer;
-
-          const gainNode = ac.createGain();
-          const targetGain = isVolumeMutedRef.current ? 0 : volumeRef.current;
-          // small fade-in to avoid clicks/pops on chunk boundaries
-          gainNode.gain.setValueAtTime(0.0001, nextStartTimeRef.current);
-          gainNode.gain.linearRampToValueAtTime(
-            Math.max(0, targetGain),
-            nextStartTimeRef.current + 0.03,
-          );
-
-          source.connect(gainNode);
-          gainNode.connect(ac.destination);
-
-          try {
-            source.start(nextStartTimeRef.current);
-          } catch (e) {
-            console.warn("Failed to start source", e);
-          }
-
-          nextStartTimeRef.current += duration;
-          queuedDurationRef.current -= duration;
-        }
-      }, 150); // Un peu plus fréquent
+    const socket = io(AUDIO_SOCKET_OPTIONS);
+    const reset = () => {
+      audioRef.current?.main?.reset();
+      audioRef.current?.guest?.reset();
+      setIsBuffering(wantedRef.current);
     };
-
-    const stopScheduler = () => {
-      if (schedulerIntervalRef.current) {
-        clearInterval(schedulerIntervalRef.current);
-        schedulerIntervalRef.current = null;
-      }
-    };
-
-    // Start scheduler when appropriate
-    startScheduler();
-
+    socket.on("live-status", live => {
+      liveRef.current = live;
+      setIsLive(live);
+      reset();
+      if (!live) setActiveSpeakerName(null);
+    });
+    socket.on("disconnect", () => {
+      liveRef.current = false;
+      setIsLive(false);
+      setActiveSpeakerName(null);
+      reset();
+    });
+    socket.on("audio-stream", data => {
+      if (wantedRef.current && liveRef.current) audioRef.current?.main?.push(data);
+    });
+    socket.on("listener-audio-stream", data => {
+      if (wantedRef.current && liveRef.current) audioRef.current?.guest?.push(data);
+    });
+    socket.on("speaker-on-air", ({ name }) => {
+      audioRef.current?.guest?.reset();
+      setActiveSpeakerName(name);
+    });
+    socket.on("speaker-off-air", () => {
+      audioRef.current?.guest?.reset();
+      setActiveSpeakerName(null);
+    });
+    const generation = generationRef;
     return () => {
-      if (socketRef.current) socketRef.current.disconnect();
+      socket.disconnect();
+      generation.current++;
+      wantedRef.current = false;
+      const audio = audioRef.current;
+      audioRef.current = null;
+      audio?.main?.stop();
+      audio?.guest?.stop();
+      if (audio) { audio.context.onstatechange = null; void audio.context.close().catch(() => {}); }
     };
   }, []);
 
-  useEffect(() => {
-    // Pas besoin de mettre à jour audioRef.volume ici car on utilise Web Audio API
-  }, [volume, isMuted]);
-
-  const togglePlay = () => {
-    if (!isPlaying) {
-      if (isLive) {
-        setIsPlaying(true);
-      } else {
-        alert("La radio est actuellement hors ligne.");
-      }
-    } else {
+  const togglePlay = async () => {
+    const previous = audioRef.current;
+    // A browser interruption needs a new user gesture, not a silent failure.
+    if (wantedRef.current && previous?.context.state !== "running") {
+      try {
+        await previous?.context.resume();
+        setError("");
+      } catch { setError("Touchez Lecture pour réactiver le son."); }
+      return;
+    }
+    if (wantedRef.current) {
+      wantedRef.current = false;
+      generationRef.current++;
+      audioRef.current = null;
+      previous?.main?.stop();
+      previous?.guest?.stop();
+      if (previous) { previous.context.onstatechange = null; void previous.context.close().catch(() => {}); }
       setIsPlaying(false);
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
-        audioContextRef.current = null;
-      }
-      nextStartTimeRef.current = 0;
       setIsBuffering(false);
+      setError("");
+      return;
+    }
+    if (!liveRef.current) { setError("La radio est actuellement hors ligne."); return; }
+    const generation = ++generationRef.current;
+    wantedRef.current = true;
+    setIsPlaying(true);
+    setIsBuffering(true);
+    setError("");
+    try {
+      // Construct AND resume synchronously from the click, before loading modules.
+      const context = createRadioContext();
+      const audio = { context };
+      audioRef.current = audio;
+      const resumed = context.resume();
+      audio.main = await createPlayback(context, buffering => {
+        if (generation === generationRef.current && wantedRef.current) setIsBuffering(buffering);
+      });
+      audio.guest = await createPlayback(context);
+      await resumed;
+      if (generation !== generationRef.current) {
+        audio.main.stop(); audio.guest.stop();
+        if (context.state !== "closed") await context.close();
+        return;
+      }
+      audio.main.volume(levelRef.current);
+      audio.guest.volume(levelRef.current);
+      context.onstatechange = () => {
+        if (context.state !== "running" && wantedRef.current) {
+          audio.main.reset(); audio.guest.reset();
+          setError("Son suspendu. Touchez Lecture pour le reprendre.");
+        } else if (context.state === "running") setError("");
+      };
+    } catch (err) {
+      if (generation !== generationRef.current) return;
+      const audio = audioRef.current;
+      audioRef.current = null;
+      audio?.main?.stop(); audio?.guest?.stop();
+      if (audio && audio.context.state !== "closed") void audio.context.close().catch(() => {});
+      wantedRef.current = false;
+      setIsPlaying(false);
+      setIsBuffering(false);
+      setError(err.message || "Impossible de lancer le son. Réessayez.");
     }
   };
 
-  const toggleMute = () => {
-    setIsMuted(!isMuted);
-  };
+  const toggleMute = () => setIsMuted(value => !value);
 
   return (
     <div className={`${styles.playerContainer} glass`}>
       <div className={styles.info}>
         <div className={isLive ? "live-indicator" : styles.offlineIndicator}>
           <div className={isLive ? "live-dot" : styles.offlineDot}></div>
-          <span>{isLive ? (isBuffering ? "Mise en mémoire..." : "En Direct") : "Hors Ligne"}</span>
+          <span role="status">{isLive ? (isBuffering ? "Connexion audio..." : "En Direct") : "Hors Ligne"}</span>
         </div>
         <h3 className={styles.title}>{isLive ? currentShow : "RTO"}</h3>
         <p className={styles.subtitle}>
           {isLive ? "En direct de la Cathédrale" : "La Voix de la Foi"}
         </p>
+        {activeSpeakerName && (
+          <div className={styles.speakerIndicator}>
+            <div className={styles.speakerDot} />
+            <span>{activeSpeakerName} à l&apos;antenne</span>
+          </div>
+        )}
       </div>
 
+      {error && <p role="alert">{error}</p>}
       <div className={styles.controls}>
-        <button className={styles.playBtn} onClick={togglePlay}>
+        <button className={styles.playBtn} onClick={togglePlay} aria-label={error ? "Reprendre le son" : isPlaying ? "Mettre en pause" : "Écouter le direct"}>
           {isPlaying ? (
             <Pause fill="currentColor" />
           ) : (
@@ -242,7 +190,7 @@ export default function RadioPlayer({ currentShow }) {
             key={i}
             className={styles.bar}
             animate={{
-              height: isPlaying ? [10, 30, 15, 40, 10] : 4,
+              height: isPlaying && isLive && !isBuffering ? [10, 30, 15, 40, 10] : 4,
             }}
             transition={{
               duration: 1,

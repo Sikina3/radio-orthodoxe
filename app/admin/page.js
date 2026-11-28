@@ -1,9 +1,10 @@
 "use client";
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useEffectEvent } from "react";
 import Navbar from "@/components/Navbar";
-import { Mic, MicOff, Radio, Settings, LogOut, Music } from "lucide-react";
+import { Mic, MicOff, Radio, Settings, LogOut, Music, PhoneCall, Check, X, PhoneOff } from "lucide-react";
 import styles from "./admin.module.css";
 import { io } from "socket.io-client";
+import { AUDIO_SOCKET_OPTIONS, createRadioContext, createCapture, createPlayback, sendAudio, announceBroadcast } from "@/lib/radio-audio";
 import { useRouter } from "next/navigation";
 
 export default function AdminPage() {
@@ -21,11 +22,41 @@ export default function AdminPage() {
     { name: "Prière du Matin.mp3", duration: "12:45" },
     { name: "Cloches de la Cathédrale.wav", duration: "01:15" },
   ]);
+
   const [audioDevices, setAudioDevices] = useState([]);
   const [selectedDevice, setSelectedDevice] = useState("");
-  
-  const mediaRecorderRef = useRef(null);
+
+  // Prise de Parole
+  const [pendingRequests, setPendingRequests] = useState([]);
+  const [activeSpeaker, setActiveSpeaker] = useState(null);
+  const activeSpeakerRef = useRef(null);
+  const [listenerAudioEnabled, setListenerAudioEnabled] = useState(true);
+  const listenerAudioEnabledRef = useRef(true);
+
+  useEffect(() => {
+    activeSpeakerRef.current = activeSpeaker;
+    listenerAudioEnabledRef.current = listenerAudioEnabled;
+    monitorRef.current?.volume(listenerAudioEnabled ? 1 : 0);
+  }, [activeSpeaker, listenerAudioEnabled]);
+
+  const captureStreamRef = useRef(null);
+  const monitorRef = useRef(null);
+  const broadcastingRef = useRef(false);
+  const startingRef = useRef(false);
+  const captureGenerationRef = useRef(0);
+  const broadcastTitleRef = useRef("");
+  const [audioError, setAudioError] = useState("");
   const router = useRouter();
+  const onReconnect = useEffectEvent(async () => {
+    if (!broadcastingRef.current) return;
+    try {
+      await announceBroadcast(socketRef.current, broadcastTitleRef.current);
+      setAudioError("");
+    } catch (err) {
+      stopAll();
+      setAudioError(err.message);
+    }
+  });
 
   useEffect(() => {
     const auth = localStorage.getItem("admin_auth");
@@ -34,7 +65,14 @@ export default function AdminPage() {
       return;
     }
 
-    const socket = io();
+    const socket = io(AUDIO_SOCKET_OPTIONS);
+    socket.on("connect", () => {
+      onReconnect();
+    });
+    socket.on("disconnect", () => {
+      monitorRef.current?.reset();
+      if (broadcastingRef.current) setAudioError("Connexion interrompue. Reconnexion en cours…");
+    });
     socketRef.current = socket;
 
     socket.on("user-count", (count) => {
@@ -43,6 +81,26 @@ export default function AdminPage() {
 
     socket.on("update-schedule", (newSchedule) => {
       setSchedule(newSchedule);
+    });
+
+    socket.on("pending-requests-update", (requests) => {
+      setPendingRequests(requests);
+    });
+
+    socket.on("speaker-on-air", (speaker) => {
+      activeSpeakerRef.current = speaker;
+      monitorRef.current?.reset();
+      setActiveSpeaker(speaker);
+    });
+
+    socket.on("speaker-off-air", () => {
+      activeSpeakerRef.current = null;
+      monitorRef.current?.reset();
+      setActiveSpeaker(null);
+    });
+
+    socket.on("listener-audio-stream", data => {
+      if (activeSpeakerRef.current) monitorRef.current?.push(data);
     });
 
     // Charger les périphériques audio
@@ -58,10 +116,18 @@ export default function AdminPage() {
     };
     getDevices();
 
+    const captureGeneration = captureGenerationRef;
     return () => {
-      if (socketRef.current) socketRef.current.disconnect();
+      captureGeneration.current++;
+      broadcastingRef.current = false;
+      processorRef.current?.stop();
+      monitorRef.current?.stop();
+      captureStreamRef.current?.getTracks().forEach(track => track.stop());
+      const context = audioContextRef.current;
+      if (context) { context.onstatechange = null; void context.close().catch(() => {}); }
+      socket.disconnect();
     };
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     if (stream) {
@@ -117,7 +183,15 @@ export default function AdminPage() {
 
   const toggleLive = async (startMuted = false) => {
     if (!isLive) {
+      if (startingRef.current) return;
+      if (!socketRef.current?.connected) { setAudioError("Connexion au serveur indisponible."); return; }
+      startingRef.current = true;
+      const generation = ++captureGenerationRef.current;
       try {
+        setAudioError("");
+        const audioContext = createRadioContext();
+        audioContextRef.current = audioContext;
+        await audioContext.resume();
         if (startMuted) setIsMuted(true);
         const audioStream = await navigator.mediaDevices.getUserMedia({ 
           audio: {
@@ -128,13 +202,11 @@ export default function AdminPage() {
           } 
         });
         
+        if (generation !== captureGenerationRef.current) { audioStream.getTracks().forEach(track => track.stop()); return; }
+        captureStreamRef.current = audioStream;
+        audioStream.getAudioTracks().forEach(track => { track.enabled = !(startMuted || isMuted); });
         setStream(audioStream);
-        setIsLive(true);
 
-        // Qualité : 12kHz Mono PCM (~192kbps / 24KB/s)
-        // C'est le réglage "sécurité" pour que ça passe même quand votre box descend à 30-40 KB/s.
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 12000 });
-        audioContextRef.current = audioContext;
 
         const mixedOutput = audioContext.createGain();
         mixedOutputRef.current = mixedOutput;
@@ -163,31 +235,34 @@ export default function AdminPage() {
         musicGainNodeRef.current = musicGain;
         musicGain.connect(mixedOutput);
 
-        // Augmenter la taille du buffer pour réduire la surcharge des paquets réseau
-        const processor = audioContext.createScriptProcessor(8192, 1, 1);
-        processorRef.current = processor;
-
-        processor.onaudioprocess = (e) => {
-          const inputData = e.inputBuffer.getChannelData(0);
-          // Utiliser un buffer plus compact si possible, mais ici on reste en Int16
-          const int16Data = new Int16Array(inputData.length);
-          for (let i = 0; i < inputData.length; i++) {
-            // Clipping simple pour éviter les distorsions
-            const s = Math.max(-1, Math.min(1, inputData[i]));
-            int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-          }
-          if (socketRef.current && socketRef.current.connected) {
-            socketRef.current.emit('audio-data', int16Data.buffer);
+        const capture = await createCapture(audioContext, mixedOutput, pcm => {
+          if (broadcastingRef.current) sendAudio(socketRef.current, "audio-data", pcm);
+        });
+        if (generation !== captureGenerationRef.current) { capture.stop(); return; }
+        processorRef.current = capture;
+        const monitor = await createPlayback(audioContext);
+        if (generation !== captureGenerationRef.current) {
+          capture.stop(); monitor.stop(); return;
+        }
+        monitorRef.current = monitor;
+        monitor.volume(listenerAudioEnabledRef.current ? 1 : 0);
+        await announceBroadcast(socketRef.current, showTitle);
+        if (generation !== captureGenerationRef.current) return;
+        broadcastTitleRef.current = showTitle;
+        broadcastingRef.current = true;
+        setIsLive(true);
+        audioContext.onstatechange = () => {
+          if (broadcastingRef.current && audioContext.state !== "running") {
+            setAudioError("Le navigateur a suspendu le micro. Touchez Reprendre le son.");
           }
         };
-
-        mixedOutput.connect(processor);
-        processor.connect(audioContext.destination);
-
-        if (socketRef.current) socketRef.current.emit("start-stream", showTitle);
       } catch (err) {
+        if (generation !== captureGenerationRef.current) return;
         console.error("Error accessing microphone:", err);
-        alert("Impossible d'accéder au microphone.");
+        stopAll();
+        setAudioError(err.message || "Impossible de démarrer le microphone.");
+      } finally {
+        startingRef.current = false;
       }
     } else {
       stopAll();
@@ -195,24 +270,26 @@ export default function AdminPage() {
   };
 
   const stopAll = () => {
+    captureGenerationRef.current++;
+    broadcastingRef.current = false;
     setIsPlaylistPlaying(false);
     isPlaylistPlayingRef.current = false;
-    if (processorRef.current) {
-      processorRef.current.disconnect();
-      processorRef.current.onaudioprocess = null;
-    }
-    if (sourceRef.current) sourceRef.current.disconnect();
+    processorRef.current?.stop(); processorRef.current = null;
+    monitorRef.current?.stop(); monitorRef.current = null;
+    if (sourceRef.current) { sourceRef.current.disconnect(); sourceRef.current = null; }
     if (musicSourceRef.current) {
       musicSourceRef.current.onended = null;
-      musicSourceRef.current.stop();
+      try { musicSourceRef.current.stop(); } catch { /* already ended */ }
+      musicSourceRef.current = null;
     }
-    if (audioContextRef.current) audioContextRef.current.close();
-    
-    if (stream) {
-      stream.getTracks().forEach(track => track.stop());
-    }
+    const context = audioContextRef.current;
+    audioContextRef.current = null;
+    if (context) { context.onstatechange = null; void context.close().catch(() => {}); }
+    captureStreamRef.current?.getTracks().forEach(track => track.stop());
+    captureStreamRef.current = null;
+    setStream(null);
     setIsLive(false);
-    if (socketRef.current) socketRef.current.emit("stop-stream");
+    if (socketRef.current?.connected) socketRef.current.emit("stop-stream");
   };
 
   const playNextTrack = async (indexOverride = -1) => {
@@ -283,6 +360,18 @@ export default function AdminPage() {
     router.push("/admin/login");
   };
 
+  const acceptSpeakRequest = (socketId) => {
+    if (socketRef.current) socketRef.current.emit("accept-speak-request", { socketId });
+  };
+
+  const rejectSpeakRequest = (socketId) => {
+    if (socketRef.current) socketRef.current.emit("reject-speak-request", { socketId });
+  };
+
+  const endSpeakSession = () => {
+    if (socketRef.current) socketRef.current.emit("end-speak-session");
+  };
+
   return (
     <div className={styles.container}>
       <Navbar />
@@ -296,6 +385,10 @@ export default function AdminPage() {
             </button>
           </div>
           <p>Gérez vos émissions et lancez votre direct.</p>
+          {audioError && <div role="alert"><p>{audioError}</p>{isLive && <button onClick={async () => {
+            try { await audioContextRef.current?.resume(); setAudioError(""); }
+            catch { setAudioError("Impossible de reprendre le son. Relancez le direct."); }
+          }}>Reprendre le son</button>}</div>}
         </div>
 
         <div className={styles.grid}>
@@ -311,7 +404,7 @@ export default function AdminPage() {
             </div>
 
             <div className={styles.liveSettings}>
-              <label>Nom de l'émission :</label>
+              <label>Nom de l&apos;émission :</label>
               <input 
                 type="text" 
                 value={showTitle} 
@@ -325,7 +418,7 @@ export default function AdminPage() {
             <div className={styles.controls}>
               <button 
                 className={`${styles.liveBtn} ${isLive ? styles.stopBtn : styles.startBtn}`}
-                onClick={toggleLive}
+                onClick={() => toggleLive()}
               >
                 {isLive ? "Arrêter la Diffusion" : "Lancer le Direct"}
               </button>
@@ -469,7 +562,41 @@ export default function AdminPage() {
           </div>
 
           <div className={styles.statsSection}>
-            <h2>Statistiques d'Audience</h2>
+            <div className={`${styles.card} glass`}>
+              <h2>Auditeurs en Attente</h2>
+              {activeSpeaker ? (
+                <div className={styles.activeSpeakerBox}>
+                  <div className={styles.activeSpeakerHeader}>
+                    <div className={styles.activeSpeakerDot} />
+                    <span>En Antenne</span>
+                  </div>
+                  <h3 className={styles.activeSpeakerName}>{activeSpeaker.name}</h3>
+                  <button onClick={endSpeakSession} className={styles.hangUpBtnAdmin}>
+                    <PhoneOff size={16} /> Raccrocher
+                  </button>
+                </div>
+              ) : pendingRequests.length > 0 ? (
+                <div className={styles.pendingList}>
+                  {pendingRequests.map((req, i) => (
+                    <div key={req.socketId} className={styles.pendingItem}>
+                      <span className={styles.pendingNumber}>{i+1}</span>
+                      <span className={styles.pendingName}>{req.name}</span>
+                      <div className={styles.pendingActions}>
+                        <button onClick={() => acceptSpeakRequest(req.socketId)} className={styles.acceptBtn} title="Accepter"><Check size={16}/></button>
+                        <button onClick={() => rejectSpeakRequest(req.socketId)} className={styles.rejectBtn} title="Refuser"><X size={16}/></button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className={styles.emptyRequests}>
+                  <PhoneCall size={24} opacity={0.3} />
+                  <p>Aucune demande pour le moment</p>
+                </div>
+              )}
+            </div>
+
+            <h2 style={{marginTop: "2rem"}}>Statistiques d&apos;Audience</h2>
             <div className={styles.statsGrid}>
               <div className={styles.statCard}>
                 <span className={styles.statValue}>{audienceCount}</span>
@@ -477,7 +604,7 @@ export default function AdminPage() {
               </div>
               <div className={styles.statCard}>
                 <span className={styles.statValue}>1.2k</span>
-                <span className={styles.statLabel}>Total Aujourd'hui</span>
+                <span className={styles.statLabel}>Total Aujourd&apos;hui</span>
               </div>
               <div className={styles.statCard}>
                 <span className={styles.statValue}>4.8/5</span>

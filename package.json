@@ -6,7 +6,8 @@
     "dev": "node server.js",
     "build": "next build",
     "start": "NODE_ENV=production node server.js",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:audio": "node --test tools/radio-audio.test.cjs tools/radio-server.test.cjs"
   },
   "dependencies": {
     "framer-motion": "^12.29.2",

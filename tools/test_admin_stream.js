@@ -2,13 +2,13 @@ const { io } = require("socket.io-client");
 
 const socket = io("http://localhost:3000", { transports: ["websocket"] });
 
-const SAMPLE_RATE = 22050;
-const CHUNK_SAMPLES = 2048; // ~0.093s per chunk
+const SAMPLE_RATE = 12000;
+const CHUNK_SAMPLES = 480; // 40 ms, same format as the browser capture
 const FREQUENCY = 440;
 
 socket.on("connect", () => {
   console.log("Connected as test-admin", socket.id);
-  socket.emit("start-stream", { title: "Test Stream", config: { sampleRate: SAMPLE_RATE } });
+  socket.emit("start-stream", "Test Stream");
 
   let t = 0;
   const sendChunk = () => {
